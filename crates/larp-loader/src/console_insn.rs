@@ -73,6 +73,11 @@ const ARITHMETIC: u32 = CF | PF | AF | ZF | SF | OF;
 /// The instructions handled, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
+    Blsi {
+        dst: usize,
+        src: usize,
+        wide: bool,
+    },
     /// `clzero`; with an address-size prefix the address is EAX.
     Clzero {
         addr32: bool,
@@ -137,6 +142,7 @@ impl Op {
             Op::Extrq { .. } => ("extrq", 1 << 7),
             Op::Insertq { .. } => ("insertq", 1 << 8),
             Op::Replaced => ("replaced clwb", 1 << 9),
+            Op::Blsi { .. } => ("blsi", 1 << 10),
         }
     }
 }
@@ -161,6 +167,16 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
     let next = ins.next_ip();
     let xmm = |i: u32| xmm_number(ins.op_register(i));
     let op = match ins.code() {
+        Code::VEX_Blsi_r32_rm32 | Code::VEX_Blsi_r64_rm64
+            if ins.op0_kind() == OpKind::Register
+                && ins.op1_kind() == OpKind::Register =>
+        {
+            Some(Op::Blsi {
+                dst: ins.op0_register().number(),
+                src: ins.op1_register().number(),
+                wide: ins.op0_register().is_gpr64(),
+            })
+        },
         Code::Clzeroq => match zero_loop(&mut decoder, ip) {
             Tail::Loop { limit, end } => {
                 return Decoded {
@@ -640,6 +656,27 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
                 Low: insertq(d.Low, s.Low, len, index),
                 High: 0,
             };
+        }
+        Op::Blsi { dst, src, wide } => {
+            let Some(value) = gpr(ctx, src).map(|r| *r) else {
+                return false;
+            };
+            let mask = if wide { u64::MAX } else { 0xffff_ffff };
+            let value = value & mask;
+            let result = value & value.wrapping_neg();
+            let sign = if wide { 1u64 << 63 } else { 1u64 << 31 };
+
+            let Some(target) = gpr(ctx, dst) else {
+                return false;
+            };
+            *target = result;
+
+            let mut flags = 0u32;
+            if value != 0 { flags |= CF; }
+            if result == 0 { flags |= ZF; }
+            if result & sign != 0 { flags |= SF; }
+
+            ctx.EFlags = (ctx.EFlags & !(CF | ZF | SF | OF)) | flags;
         }
         Op::Replaced => return true,
     }

@@ -73,6 +73,19 @@ const ARITHMETIC: u32 = CF | PF | AF | ZF | SF | OF;
 /// The instructions handled, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
+    Rorx {
+        dst: usize,
+        src: usize,
+        count: u32,
+        wide: bool,
+    },
+    BmiShift {
+        dst: usize,
+        src: usize,
+        count: usize,
+        wide: bool,
+        mode: u8,
+    },
     Mulx {
         hi: usize,
         lo: usize,
@@ -150,6 +163,10 @@ impl Op {
             Op::Replaced => ("replaced clwb", 1 << 9),
             Op::Blsi { .. } => ("blsi", 1 << 10),
             Op::Mulx { .. } => ("mulx", 1 << 11),
+            Op::Rorx { .. } => ("rorx", 1 << 12),
+            Op::BmiShift { mode: 0, .. } => ("shlx", 1 << 13),
+            Op::BmiShift { mode: 1, .. } => ("shrx", 1 << 14),
+            Op::BmiShift { .. } => ("sarx", 1 << 15),
         }
     }
 }
@@ -174,6 +191,43 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
     let next = ins.next_ip();
     let xmm = |i: u32| xmm_number(ins.op_register(i));
     let op = match ins.code() {
+        Code::VEX_Rorx_r32_rm32_imm8 |
+        Code::VEX_Rorx_r64_rm64_imm8
+            if ins.op0_kind() == OpKind::Register
+                && ins.op1_kind() == OpKind::Register =>
+        {
+            Some(Op::Rorx {
+                dst: ins.op0_register().number(),
+                src: ins.op1_register().number(),
+                count: u32::from(ins.immediate8()),
+                wide: ins.op0_register().is_gpr64(),
+            })
+        },
+        Code::VEX_Shlx_r32_rm32_r32 |
+        Code::VEX_Shlx_r64_rm64_r64 |
+        Code::VEX_Shrx_r32_rm32_r32 |
+        Code::VEX_Shrx_r64_rm64_r64 |
+        Code::VEX_Sarx_r32_rm32_r32 |
+        Code::VEX_Sarx_r64_rm64_r64
+            if ins.op0_kind() == OpKind::Register
+                && ins.op1_kind() == OpKind::Register
+                && ins.op2_kind() == OpKind::Register =>
+        {
+            let mode = match ins.code() {
+                Code::VEX_Shlx_r32_rm32_r32 |
+                Code::VEX_Shlx_r64_rm64_r64 => 0,
+                Code::VEX_Shrx_r32_rm32_r32 |
+                Code::VEX_Shrx_r64_rm64_r64 => 1,
+                _ => 2,
+            };
+            Some(Op::BmiShift {
+                dst: ins.op0_register().number(),
+                src: ins.op1_register().number(),
+                count: ins.op2_register().number(),
+                wide: ins.op0_register().is_gpr64(),
+                mode,
+            })
+        },
         Code::VEX_Mulx_r32_r32_rm32 |
         Code::VEX_Mulx_r64_r64_rm64
             if ins.op0_kind() == OpKind::Register
@@ -713,6 +767,50 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
                 return false;
             };
             *target = high;
+        }
+        Op::Rorx { dst, src, count, wide } => {
+            let Some(value) = gpr(ctx, src).map(|r| *r) else {
+                return false;
+            };
+            let result = if wide {
+                value.rotate_right(count & 63)
+            } else {
+                (value as u32).rotate_right(count & 31) as u64
+            };
+            let Some(target) = gpr(ctx, dst) else {
+                return false;
+            };
+            *target = result;
+        }
+        Op::BmiShift { dst, src, count, wide, mode } => {
+            let Some(value) = gpr(ctx, src).map(|r| *r) else {
+                return false;
+            };
+            let Some(amount) = gpr(ctx, count).map(|r| *r) else {
+                return false;
+            };
+            let result = if wide {
+                let n = (amount & 63) as u32;
+                match mode {
+                    0 => value << n,
+                    1 => value >> n,
+                    2 => ((value as i64) >> n) as u64,
+                    _ => return false,
+                }
+            } else {
+                let n = (amount & 31) as u32;
+                let v = value as u32;
+                match mode {
+                    0 => (v << n) as u64,
+                    1 => (v >> n) as u64,
+                    2 => (((v as i32) >> n) as u32) as u64,
+                    _ => return false,
+                }
+            };
+            let Some(target) = gpr(ctx, dst) else {
+                return false;
+            };
+            *target = result;
         }
         Op::Replaced => return true,
     }

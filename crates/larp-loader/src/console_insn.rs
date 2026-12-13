@@ -73,6 +73,12 @@ const ARITHMETIC: u32 = CF | PF | AF | ZF | SF | OF;
 /// The instructions handled, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
+    Mulx {
+        hi: usize,
+        lo: usize,
+        src: usize,
+        wide: bool,
+    },
     Blsi {
         dst: usize,
         src: usize,
@@ -143,6 +149,7 @@ impl Op {
             Op::Insertq { .. } => ("insertq", 1 << 8),
             Op::Replaced => ("replaced clwb", 1 << 9),
             Op::Blsi { .. } => ("blsi", 1 << 10),
+            Op::Mulx { .. } => ("mulx", 1 << 11),
         }
     }
 }
@@ -167,6 +174,19 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
     let next = ins.next_ip();
     let xmm = |i: u32| xmm_number(ins.op_register(i));
     let op = match ins.code() {
+        Code::VEX_Mulx_r32_r32_rm32 |
+        Code::VEX_Mulx_r64_r64_rm64
+            if ins.op0_kind() == OpKind::Register
+                && ins.op1_kind() == OpKind::Register
+                && ins.op2_kind() == OpKind::Register =>
+        {
+            Some(Op::Mulx {
+                hi: ins.op0_register().number(),
+                lo: ins.op1_register().number(),
+                src: ins.op2_register().number(),
+                wide: ins.op0_register().is_gpr64(),
+            })
+        },
         Code::VEX_Blsi_r32_rm32 | Code::VEX_Blsi_r64_rm64
             if ins.op0_kind() == OpKind::Register
                 && ins.op1_kind() == OpKind::Register =>
@@ -677,6 +697,22 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             if result & sign != 0 { flags |= SF; }
 
             ctx.EFlags = (ctx.EFlags & !(CF | ZF | SF | OF)) | flags;
+        }
+        Op::Mulx { hi, lo, src, wide } => {
+            let Some(value) = gpr(ctx, src).map(|r| *r) else {
+                return false;
+            };
+            let (high, low) = mulx_parts(ctx.Rdx, value, wide);
+
+            let Some(target) = gpr(ctx, lo) else {
+                return false;
+            };
+            *target = low;
+
+            let Some(target) = gpr(ctx, hi) else {
+                return false;
+            };
+            *target = high;
         }
         Op::Replaced => return true,
     }
@@ -1404,5 +1440,39 @@ mod clzero_patch_tests {
             }
         }
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+}
+
+
+fn mulx_parts(a: u64, b: u64, wide: bool) -> (u64, u64) {
+    if wide {
+        let product = (a as u128) * (b as u128);
+        ((product >> 64) as u64, product as u64)
+    } else {
+        let product = (a as u32 as u64) * (b as u32 as u64);
+        (product >> 32, product & 0xffff_ffff)
+    }
+}
+
+#[cfg(test)]
+mod rosetta_bmi_tests {
+    use super::*;
+
+    #[test]
+    fn mulx_decode() {
+        let d = classify(&[0xc4, 0xe2, 0xfb, 0xf6, 0xc0], 0x1000);
+        assert_eq!(d.op, Some(Op::Mulx {
+            hi: 0, lo: 0, src: 0, wide: true,
+        }));
+        assert_eq!(d.next, 0x1005);
+    }
+
+    #[test]
+    fn mulx_arithmetic() {
+        assert_eq!(mulx_parts(3, 7, true), (0, 21));
+        assert_eq!(mulx_parts(u64::MAX, 2, true),
+                   (1, u64::MAX - 1));
+        assert_eq!(mulx_parts(0xffff_ffff, 2, false),
+                   (1, 0xffff_fffe));
     }
 }

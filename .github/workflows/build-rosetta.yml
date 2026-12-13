@@ -1,0 +1,46 @@
+name: Build VODKA Rosetta
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Find DXC
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxc.exe" |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $dxc) {
+            throw "DXC not found"
+          }
+          "DXC=$($dxc.FullName)" >> $env:GITHUB_ENV
+
+      - name: Build runtime
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64"
+          CARGO_PROFILE_RELEASE_LTO: "fat"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+        run: cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rosetta
+          path: target/x86_64-pc-windows-msvc/release/vodka.exe
+          if-no-files-found: error

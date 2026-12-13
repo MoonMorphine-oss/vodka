@@ -70,18 +70,69 @@ const SF: u32 = 1 << 7;
 const OF: u32 = 1 << 11;
 const ARITHMETIC: u32 = CF | PF | AF | ZF | SF | OF;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BmiSource {
+    Register(usize),
+    Memory {
+        base: Register,
+        index: Register,
+        scale: u32,
+        displacement: u64,
+    },
+}
+
+fn bmi_source(ins: &iced_x86::Instruction, operand: u32)
+    -> Option<BmiSource>
+{
+    match ins.op_kind(operand) {
+        OpKind::Register => {
+            Some(BmiSource::Register(
+                ins.op_register(operand).number()
+            ))
+        }
+        OpKind::Memory => {
+            if matches!(ins.memory_segment(),
+                Register::FS | Register::GS)
+            {
+                return None;
+            }
+
+            let base = ins.memory_base();
+            let index = ins.memory_index();
+
+            if base.is_gpr32() || index.is_gpr32()
+                || base == Register::EIP
+            {
+                return None;
+            }
+
+            Some(BmiSource::Memory {
+                base: if base == Register::RIP {
+                    Register::None
+                } else {
+                    base
+                },
+                index,
+                scale: ins.memory_index_scale(),
+                displacement: ins.memory_displacement64(),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The instructions handled, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
     Rorx {
         dst: usize,
-        src: usize,
+        src: BmiSource,
         count: u32,
         wide: bool,
     },
     BmiShift {
         dst: usize,
-        src: usize,
+        src: BmiSource,
         count: usize,
         wide: bool,
         mode: u8,
@@ -89,12 +140,12 @@ enum Op {
     Mulx {
         hi: usize,
         lo: usize,
-        src: usize,
+        src: BmiSource,
         wide: bool,
     },
     Blsi {
         dst: usize,
-        src: usize,
+        src: BmiSource,
         wide: bool,
     },
     /// `clzero`; with an address-size prefix the address is EAX.
@@ -194,11 +245,11 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         Code::VEX_Rorx_r32_rm32_imm8 |
         Code::VEX_Rorx_r64_rm64_imm8
             if ins.op0_kind() == OpKind::Register
-                && ins.op1_kind() == OpKind::Register =>
+                && bmi_source(&ins, 1).is_some() =>
         {
             Some(Op::Rorx {
                 dst: ins.op0_register().number(),
-                src: ins.op1_register().number(),
+                src: bmi_source(&ins, 1).unwrap(),
                 count: u32::from(ins.immediate8()),
                 wide: ins.op0_register().is_gpr64(),
             })
@@ -210,8 +261,8 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         Code::VEX_Sarx_r32_rm32_r32 |
         Code::VEX_Sarx_r64_rm64_r64
             if ins.op0_kind() == OpKind::Register
-                && ins.op1_kind() == OpKind::Register
-                && ins.op2_kind() == OpKind::Register =>
+                && bmi_source(&ins, 1).is_some()
+                && bmi_source(&ins, 2).is_some() =>
         {
             let mode = match ins.code() {
                 Code::VEX_Shlx_r32_rm32_r32 |
@@ -222,7 +273,7 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
             };
             Some(Op::BmiShift {
                 dst: ins.op0_register().number(),
-                src: ins.op1_register().number(),
+                src: bmi_source(&ins, 1).unwrap(),
                 count: ins.op2_register().number(),
                 wide: ins.op0_register().is_gpr64(),
                 mode,
@@ -231,23 +282,23 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         Code::VEX_Mulx_r32_r32_rm32 |
         Code::VEX_Mulx_r64_r64_rm64
             if ins.op0_kind() == OpKind::Register
-                && ins.op1_kind() == OpKind::Register
-                && ins.op2_kind() == OpKind::Register =>
+                && bmi_source(&ins, 1).is_some()
+                && bmi_source(&ins, 2).is_some() =>
         {
             Some(Op::Mulx {
                 hi: ins.op0_register().number(),
                 lo: ins.op1_register().number(),
-                src: ins.op2_register().number(),
+                src: bmi_source(&ins, 2).unwrap(),
                 wide: ins.op0_register().is_gpr64(),
             })
         },
         Code::VEX_Blsi_r32_rm32 | Code::VEX_Blsi_r64_rm64
             if ins.op0_kind() == OpKind::Register
-                && ins.op1_kind() == OpKind::Register =>
+                && bmi_source(&ins, 1).is_some() =>
         {
             Some(Op::Blsi {
                 dst: ins.op0_register().number(),
-                src: ins.op1_register().number(),
+                src: bmi_source(&ins, 1).unwrap(),
                 wide: ins.op0_register().is_gpr64(),
             })
         },
@@ -732,7 +783,7 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Blsi { dst, src, wide } => {
-            let Some(value) = gpr(ctx, src).map(|r| *r) else {
+            let Some(value) = read_bmi_source(ctx, src, wide) else {
                 return false;
             };
             let mask = if wide { u64::MAX } else { 0xffff_ffff };
@@ -753,7 +804,7 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             ctx.EFlags = (ctx.EFlags & !(CF | ZF | SF | OF)) | flags;
         }
         Op::Mulx { hi, lo, src, wide } => {
-            let Some(value) = gpr(ctx, src).map(|r| *r) else {
+            let Some(value) = read_bmi_source(ctx, src, wide) else {
                 return false;
             };
             let (high, low) = mulx_parts(ctx.Rdx, value, wide);
@@ -769,7 +820,7 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             *target = high;
         }
         Op::Rorx { dst, src, count, wide } => {
-            let Some(value) = gpr(ctx, src).map(|r| *r) else {
+            let Some(value) = read_bmi_source(ctx, src, wide) else {
                 return false;
             };
             let result = if wide {
@@ -783,7 +834,7 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             *target = result;
         }
         Op::BmiShift { dst, src, count, wide, mode } => {
-            let Some(value) = gpr(ctx, src).map(|r| *r) else {
+            let Some(value) = read_bmi_source(ctx, src, wide) else {
                 return false;
             };
             let Some(amount) = gpr(ctx, count).map(|r| *r) else {
@@ -859,6 +910,65 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
         ctx.Rip = end;
     }
     true
+}
+
+#[cfg(windows)]
+fn read_bmi_source(
+    ctx: &mut CONTEXT,
+    src: BmiSource,
+    wide: bool,
+) -> Option<u64> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    match src {
+        BmiSource::Register(reg) => gpr(ctx, reg).map(|r| *r),
+        BmiSource::Memory {
+            base, index, scale, displacement
+        } => {
+            let b = if base == Register::None {
+                0
+            } else {
+                *gpr(ctx, gpr_number(base)?)?
+            };
+
+            let i = if index == Register::None {
+                0
+            } else {
+                *gpr(ctx, gpr_number(index)?)?
+            };
+
+            let address = b
+                .wrapping_add(i.wrapping_mul(u64::from(scale)))
+                .wrapping_add(displacement);
+
+            let mut bytes = [0u8; 8];
+            let mut copied = 0usize;
+            let len = if wide { 8 } else { 4 };
+
+            if address == 0
+                || address.checked_add(len as u64).is_none()
+            {
+                return None;
+            }
+
+            let ok = unsafe {
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    address as *const _,
+                    bytes.as_mut_ptr().cast(),
+                    len,
+                    &mut copied,
+                )
+            };
+
+            if ok == 0 || copied != len {
+                return None;
+            }
+
+            Some(u64::from_le_bytes(bytes))
+        }
+    }
 }
 
 /// The general register of this number in `ctx`.
@@ -1557,10 +1667,64 @@ mod rosetta_bmi_tests {
     use super::*;
 
     #[test]
+    fn mulx_memory_decode() {
+        let d = classify(
+            &[0xc4, 0xe2, 0xfb, 0xf6, 0x44, 0x24, 0x20],
+            0x1000,
+        );
+
+        assert_eq!(d.op, Some(Op::Mulx {
+            hi: 0,
+            lo: 0,
+            src: BmiSource::Memory {
+                base: Register::RSP,
+                index: Register::None,
+                scale: 1,
+                displacement: 0x20,
+            },
+            wide: true,
+        }));
+
+        assert_eq!(d.next, 0x1007);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bmi_memory_read() {
+        let value = 0x1122334455667788u64;
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rsp = (&value as *const u64) as u64;
+
+        let src = BmiSource::Memory {
+            base: Register::RSP,
+            index: Register::None,
+            scale: 1,
+            displacement: 0,
+        };
+
+        assert_eq!(
+            read_bmi_source(&mut ctx, src, true),
+            Some(value)
+        );
+
+        assert_eq!(
+            read_bmi_source(&mut ctx, src, false),
+            Some(0x55667788)
+        );
+
+        ctx.Rsp = 0;
+
+        assert_eq!(
+            read_bmi_source(&mut ctx, src, true),
+            None
+        );
+    }
+
+    #[test]
     fn mulx_decode() {
         let d = classify(&[0xc4, 0xe2, 0xfb, 0xf6, 0xc0], 0x1000);
         assert_eq!(d.op, Some(Op::Mulx {
-            hi: 0, lo: 0, src: 0, wide: true,
+            hi: 0, lo: 0, src: BmiSource::Register(0), wide: true,
         }));
         assert_eq!(d.next, 0x1005);
     }

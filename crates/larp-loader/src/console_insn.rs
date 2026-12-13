@@ -124,6 +124,15 @@ fn bmi_source(ins: &iced_x86::Instruction, operand: u32)
 /// The instructions handled, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
+    CvtPsPh {
+        dst: usize,
+        src: usize,
+        imm: u8,
+    },
+    CvtPhPs {
+        dst: usize,
+        src: usize,
+    },
     Rorx {
         dst: usize,
         src: BmiSource,
@@ -218,6 +227,8 @@ impl Op {
             Op::BmiShift { mode: 0, .. } => ("shlx", 1 << 13),
             Op::BmiShift { mode: 1, .. } => ("shrx", 1 << 14),
             Op::BmiShift { .. } => ("sarx", 1 << 15),
+            Op::CvtPsPh { .. } => ("vcvtps2ph", 1 << 16),
+            Op::CvtPhPs { .. } => ("vcvtph2ps", 1 << 17),
         }
     }
 }
@@ -242,6 +253,20 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
     let next = ins.next_ip();
     let xmm = |i: u32| xmm_number(ins.op_register(i));
     let op = match ins.code() {
+        Code::VEX_Vcvtps2ph_xmmm64_xmm_imm8
+            => match (xmm(0), xmm(1)) {
+                (Some(dst), Some(src)) => Some(Op::CvtPsPh {
+                    dst, src, imm: ins.immediate8(),
+                }),
+                _ => None,
+            },
+        Code::VEX_Vcvtph2ps_xmm_xmmm64
+            => match (xmm(0), xmm(1)) {
+                (Some(dst), Some(src)) => Some(Op::CvtPhPs {
+                    dst, src,
+                }),
+                _ => None,
+            },
         Code::VEX_Rorx_r32_rm32_imm8 |
         Code::VEX_Rorx_r64_rm64_imm8
             if ins.op0_kind() == OpKind::Register
@@ -863,6 +888,66 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
             *target = result;
         }
+        Op::CvtPsPh { dst, src, imm } => {
+            let mode = if imm & 4 != 0 {
+                ((ctx.MxCsr >> 13) & 3) as u8
+            } else {
+                imm & 3
+            };
+
+            let xmm = unsafe {
+                &mut ctx.Anonymous.FltSave.XmmRegisters
+            };
+
+            let Some(&v) = xmm.get(src) else {
+                return false;
+            };
+
+            let lanes = [
+                v.Low as u32,
+                (v.Low >> 32) as u32,
+                v.High as u32,
+                ((v.High as u64) >> 32) as u32,
+            ];
+
+            let mut packed = 0u64;
+
+            for (i, bits) in lanes.into_iter().enumerate() {
+                packed |= u64::from(fp32_to_fp16(bits, mode))
+                    << (i * 16);
+            }
+
+            let Some(d) = xmm.get_mut(dst) else {
+                return false;
+            };
+
+            *d = M128A { Low: packed, High: 0 };
+        }
+
+        Op::CvtPhPs { dst, src } => {
+            let xmm = unsafe {
+                &mut ctx.Anonymous.FltSave.XmmRegisters
+            };
+
+            let Some(&v) = xmm.get(src) else {
+                return false;
+            };
+
+            let a = fp16_to_fp32(v.Low as u16);
+            let b = fp16_to_fp32((v.Low >> 16) as u16);
+            let c = fp16_to_fp32((v.Low >> 32) as u16);
+            let e = fp16_to_fp32((v.Low >> 48) as u16);
+
+            let Some(d) = xmm.get_mut(dst) else {
+                return false;
+            };
+
+            *d = M128A {
+                Low: u64::from(a) | (u64::from(b) << 32),
+                High: (u64::from(c) | (u64::from(e) << 32)) as i64,
+            };
+        }
+
         Op::Replaced => return true,
     }
     ctx.Rip = next;
@@ -1736,5 +1821,140 @@ mod rosetta_bmi_tests {
                    (1, u64::MAX - 1));
         assert_eq!(mulx_parts(0xffff_ffff, 2, false),
                    (1, 0xffff_fffe));
+    }
+}
+
+
+fn fp16_to_fp32(h: u16) -> u32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 31);
+    let frac = u32::from(h & 1023);
+
+    match exp {
+        0 if frac == 0 => sign,
+        0 => {
+            let mut m = frac;
+            let mut e = 113u32;
+            while m & 1024 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 1023) << 13)
+        }
+        31 if frac == 0 => sign | 0x7f800000,
+        31 => sign | 0x7fc00000 | (frac << 13),
+        _ => sign | ((exp + 112) << 23) | (frac << 13),
+    }
+}
+
+fn fp32_to_fp16(bits: u32, mode: u8) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 255) as i32;
+    let frac = bits & 0x7fffff;
+    let negative = sign != 0;
+
+    if exp == 255 {
+        return sign | if frac == 0 {
+            0x7c00
+        } else {
+            0x7e00 | ((frac >> 13) as u16)
+        };
+    }
+
+    if exp == 0 && frac == 0 {
+        return sign;
+    }
+
+    let overflow = || {
+        sign | match mode {
+            0 => 0x7c00,
+            1 if negative => 0x7c00,
+            2 if !negative => 0x7c00,
+            _ => 0x7bff,
+        }
+    };
+
+    let e = exp - 112;
+
+    if e >= 31 {
+        return overflow();
+    }
+
+    let mantissa = if exp == 0 {
+        frac
+    } else {
+        frac | 0x800000
+    };
+
+    let shift = if e > 0 { 13 } else { 14 - e };
+
+    let (q, remainder, halfway) = if shift >= 32 {
+        (0u32, mantissa != 0, false)
+    } else {
+        let q = mantissa >> shift;
+        let r = mantissa & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        (q, r != 0, r > half || (r == half && q & 1 != 0))
+    };
+
+    let increment = match mode {
+        0 => halfway,
+        1 => negative && remainder,
+        2 => !negative && remainder,
+        _ => false,
+    };
+
+    let rounded = q + u32::from(increment);
+
+    let result = if e > 0 {
+        ((e as u32 - 1) << 10) + rounded
+    } else {
+        rounded
+    };
+
+    if result >= 0x7c00 {
+        return overflow();
+    }
+
+    sign | result as u16
+}
+
+#[cfg(test)]
+mod rosetta_f16c_tests {
+    use super::*;
+
+    #[test]
+    fn f16c_decode() {
+        let d = classify(
+            &[0xc4, 0xe3, 0x79, 0x1d, 0xf0, 0x03],
+            0x1000,
+        );
+
+        assert_eq!(d.op, Some(Op::CvtPsPh {
+            dst: 0, src: 6, imm: 3,
+        }));
+
+        assert_eq!(d.next, 0x1006);
+    }
+
+    #[test]
+    fn f16c_conversion() {
+        assert_eq!(fp32_to_fp16(1.0f32.to_bits(), 0), 0x3c00);
+        assert_eq!(fp32_to_fp16((-2.0f32).to_bits(), 0), 0xc000);
+        assert_eq!(fp32_to_fp16(65504.0f32.to_bits(), 0), 0x7bff);
+        assert_eq!(fp32_to_fp16(f32::INFINITY.to_bits(), 0), 0x7c00);
+        assert_eq!(fp16_to_fp32(0x3c00), 1.0f32.to_bits());
+        assert_eq!(fp16_to_fp32(0xc000), (-2.0f32).to_bits());
+        assert_eq!(fp16_to_fp32(0x0001), 0x33800000);
+    }
+
+    #[test]
+    fn f16c_rounding() {
+        let v = 1.00048828125f32;
+
+        assert_eq!(fp32_to_fp16(v.to_bits(), 0), 0x3c00);
+        assert_eq!(fp32_to_fp16(v.to_bits(), 1), 0x3c00);
+        assert_eq!(fp32_to_fp16(v.to_bits(), 2), 0x3c01);
+        assert_eq!(fp32_to_fp16(v.to_bits(), 3), 0x3c00);
     }
 }

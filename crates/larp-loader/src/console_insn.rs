@@ -124,6 +124,13 @@ fn bmi_source(ins: &iced_x86::Instruction, operand: u32)
 /// The instructions handled, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
+    BmiBits {
+        dst: usize,
+        src: BmiSource,
+        aux: usize,
+        wide: bool,
+        mode: u8,
+    },
     CvtPsPh {
         dst: usize,
         src: usize,
@@ -221,6 +228,13 @@ impl Op {
             Op::Extrq { .. } => ("extrq", 1 << 7),
             Op::Insertq { .. } => ("insertq", 1 << 8),
             Op::Replaced => ("replaced clwb", 1 << 9),
+            Op::BmiBits { mode: 0, .. } => ("andn", 1 << 18),
+            Op::BmiBits { mode: 1, .. } => ("blsr", 1 << 19),
+            Op::BmiBits { mode: 2, .. } => ("blsmsk", 1 << 20),
+            Op::BmiBits { mode: 3, .. } => ("bextr", 1 << 21),
+            Op::BmiBits { mode: 4, .. } => ("bzhi", 1 << 22),
+            Op::BmiBits { mode: 5, .. } => ("pdep", 1 << 23),
+            Op::BmiBits { .. } => ("pext", 1 << 24),
             Op::Blsi { .. } => ("blsi", 1 << 10),
             Op::Mulx { .. } => ("mulx", 1 << 11),
             Op::Rorx { .. } => ("rorx", 1 << 12),
@@ -253,6 +267,67 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
     let next = ins.next_ip();
     let xmm = |i: u32| xmm_number(ins.op_register(i));
     let op = match ins.code() {
+        Code::VEX_Andn_r32_r32_rm32 |
+        Code::VEX_Andn_r64_r64_rm64 |
+        Code::VEX_Pdep_r32_r32_rm32 |
+        Code::VEX_Pdep_r64_r64_rm64 |
+        Code::VEX_Pext_r32_r32_rm32 |
+        Code::VEX_Pext_r64_r64_rm64
+            if bmi_source(&ins, 2).is_some() =>
+        {
+            let mode = match ins.code() {
+                Code::VEX_Andn_r32_r32_rm32 |
+                Code::VEX_Andn_r64_r64_rm64 => 0,
+                Code::VEX_Pdep_r32_r32_rm32 |
+                Code::VEX_Pdep_r64_r64_rm64 => 5,
+                _ => 6,
+            };
+            Some(Op::BmiBits {
+                dst: ins.op0_register().number(),
+                src: bmi_source(&ins, 2).unwrap(),
+                aux: ins.op1_register().number(),
+                wide: ins.op0_register().is_gpr64(),
+                mode,
+            })
+        },
+        Code::VEX_Blsr_r32_rm32 |
+        Code::VEX_Blsr_r64_rm64 |
+        Code::VEX_Blsmsk_r32_rm32 |
+        Code::VEX_Blsmsk_r64_rm64
+            if bmi_source(&ins, 1).is_some() =>
+        {
+            let mode = match ins.code() {
+                Code::VEX_Blsr_r32_rm32 |
+                Code::VEX_Blsr_r64_rm64 => 1,
+                _ => 2,
+            };
+            Some(Op::BmiBits {
+                dst: ins.op0_register().number(),
+                src: bmi_source(&ins, 1).unwrap(),
+                aux: 0,
+                wide: ins.op0_register().is_gpr64(),
+                mode,
+            })
+        },
+        Code::VEX_Bextr_r32_rm32_r32 |
+        Code::VEX_Bextr_r64_rm64_r64 |
+        Code::VEX_Bzhi_r32_rm32_r32 |
+        Code::VEX_Bzhi_r64_rm64_r64
+            if bmi_source(&ins, 1).is_some() =>
+        {
+            let mode = match ins.code() {
+                Code::VEX_Bextr_r32_rm32_r32 |
+                Code::VEX_Bextr_r64_rm64_r64 => 3,
+                _ => 4,
+            };
+            Some(Op::BmiBits {
+                dst: ins.op0_register().number(),
+                src: bmi_source(&ins, 1).unwrap(),
+                aux: ins.op2_register().number(),
+                wide: ins.op0_register().is_gpr64(),
+                mode,
+            })
+        },
         Code::VEX_Vcvtps2ph_xmmm64_xmm_imm8
             => match (xmm(0), xmm(1)) {
                 (Some(dst), Some(src)) => Some(Op::CvtPsPh {
@@ -806,6 +881,21 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
                 Low: insertq(d.Low, s.Low, len, index),
                 High: 0,
             };
+        }
+        Op::BmiBits { dst, src, aux, wide, mode } => {
+            let Some(value) = read_bmi_source(ctx, src, wide) else {
+                return false;
+            };
+            let Some(other) = gpr(ctx, aux).map(|r| *r) else {
+                return false;
+            };
+            let (result, clear, flags) =
+                bmi_bits(value, other, wide, mode);
+            let Some(target) = gpr(ctx, dst) else {
+                return false;
+            };
+            *target = result;
+            ctx.EFlags = (ctx.EFlags & !clear) | flags;
         }
         Op::Blsi { dst, src, wide } => {
             let Some(value) = read_bmi_source(ctx, src, wide) else {
@@ -1958,3 +2048,141 @@ mod rosetta_f16c_tests {
         assert_eq!(fp32_to_fp16(v.to_bits(), 3), 0x3c00);
     }
 }
+
+
+fn bmi_bits(value: u64, aux: u64, wide: bool, mode: u8)
+    -> (u64, u32, u32)
+{
+    let width = if wide { 64u32 } else { 32u32 };
+    let mask = if wide { u64::MAX } else { 0xffff_ffff };
+    let value = value & mask;
+    let aux = aux & mask;
+    let sign = 1u64 << (width - 1);
+
+    let mut flags = 0u32;
+
+    let (result, clear) = match mode {
+        0 => ((!aux) & value, CF | OF | SF | ZF),
+
+        1 => {
+            if value == 0 { flags |= CF; }
+            (value & value.wrapping_sub(1), CF | OF | SF | ZF)
+        }
+
+        2 => {
+            if value == 0 { flags |= CF; }
+            (value ^ value.wrapping_sub(1), CF | OF | SF | ZF)
+        }
+
+        3 => {
+            let start = (aux & 255) as u32;
+            let len = ((aux >> 8) & 255) as u32;
+            let result = if start >= width || len == 0 {
+                0
+            } else {
+                let n = len.min(width - start);
+                let m = if n == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << n) - 1
+                };
+                (value >> start) & m
+            };
+            (result, CF | OF | ZF)
+        }
+
+        4 => {
+            let index = (aux & 255) as u32;
+            let result = if index >= width {
+                flags |= CF;
+                value
+            } else {
+                value & ((1u64 << index) - 1)
+            };
+            (result, CF | OF | SF | ZF)
+        }
+
+        5 | 6 => {
+            let mut bits = value;
+            let mut packed = 0u64;
+            let mut index = 0u32;
+
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+
+                if mode == 5 {
+                    packed |= ((aux >> index) & 1) << bit;
+                } else {
+                    packed |= ((aux >> bit) & 1) << index;
+                }
+
+                bits &= bits - 1;
+                index += 1;
+            }
+
+            (packed, 0)
+        }
+
+        _ => unreachable!(),
+    };
+
+    let result = result & mask;
+
+    if clear & ZF != 0 && result == 0 {
+        flags |= ZF;
+    }
+
+    if clear & SF != 0 && result & sign != 0 {
+        flags |= SF;
+    }
+
+    (result, clear, flags)
+}
+
+#[cfg(test)]
+mod rosetta_bmi_extended_tests {
+    use super::*;
+
+    #[test]
+    fn andn_decode() {
+        let d = classify(
+            &[0xc4, 0xe2, 0x68, 0xf2, 0xc0],
+            0x1000,
+        );
+        assert_eq!(d.op, Some(Op::BmiBits {
+            dst: 0,
+            src: BmiSource::Register(0),
+            aux: 2,
+            wide: false,
+            mode: 0,
+        }));
+        assert_eq!(d.next, 0x1005);
+    }
+
+    #[test]
+    fn bmi_arithmetic() {
+        assert_eq!(bmi_bits(0xff, 0xf0, false, 0).0, 0x0f);
+        assert_eq!(bmi_bits(0b1100, 0, false, 1).0, 0b1000);
+        assert_eq!(bmi_bits(0b1100, 0, false, 2).0, 0b0111);
+        assert_eq!(bmi_bits(0xf0, 0x0404, false, 3).0, 0xf);
+        assert_eq!(bmi_bits(0xff, 4, false, 4).0, 0xf);
+        assert_eq!(bmi_bits(0x55, 0xf, false, 5).0, 0x55);
+        assert_eq!(bmi_bits(0x55, 0x55, false, 6).0, 0xf);
+    }
+
+    #[test]
+    fn bmi_flags_and_boundaries() {
+        assert_eq!(bmi_bits(0, 0, false, 1).2, CF | ZF);
+        assert_eq!(bmi_bits(0, 0, false, 2).0, 0xffff_ffff);
+        assert_eq!(bmi_bits(0, 0, false, 2).2, CF | SF);
+        assert_eq!(bmi_bits(0xff, 32, false, 4).2, CF);
+        assert_eq!(bmi_bits(u64::MAX, 64, true, 4).0, u64::MAX);
+        assert_eq!(bmi_bits(u64::MAX, 0x4000, true, 3).0, u64::MAX);
+        assert_eq!(bmi_bits(u64::MAX, 0, false, 0).0, 0xffff_ffff);
+        assert_eq!(bmi_bits(u64::MAX, u64::MAX, true, 5).1, 0);
+        assert_eq!(bmi_bits(u64::MAX, u64::MAX, true, 6).1, 0);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod bmi_validation;

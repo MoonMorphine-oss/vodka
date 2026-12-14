@@ -1,0 +1,39 @@
+name: VODKA CPU Validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-validation:
+    runs-on: windows-2025
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Detect CPU features
+        shell: pwsh
+        run: |
+          @'
+          fn main() {
+              println!("Architecture: {}", std::env::consts::ARCH);
+              println!("BMI1: {}", std::is_x86_feature_detected!("bmi1"));
+              println!("BMI2: {}", std::is_x86_feature_detected!("bmi2"));
+              println!("F16C: {}", std::is_x86_feature_detected!("f16c"));
+              println!("AVX: {}", std::is_x86_feature_detected!("avx"));
+              println!("AVX2: {}", std::is_x86_feature_detected!("avx2"));
+          }
+          '@ | Set-Content cpu_probe.rs
+
+          rustc cpu_probe.rs -o cpu_probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\cpu_probe.exe
